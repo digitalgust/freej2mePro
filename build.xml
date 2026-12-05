@@ -14,6 +14,9 @@
 		srcdir="src"
 		destdir="build/classes"
 		includeantruntime="false"
+		source="1.8"
+		target="1.8"
+		release="8"
 		debug="true"
 		debuglevel="lines,vars,source"
 	>
