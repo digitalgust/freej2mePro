@@ -37,6 +37,20 @@ import java.awt.image.BufferedImage;
 
 public class MobilePlatform {
 
+    private static volatile java.util.function.Function<String, String> inputTextProvider;
+
+    /** Host applications may translate the emulator-owned input dialog labels. */
+    public static void setInputTextProvider(java.util.function.Function<String, String> provider) {
+        inputTextProvider = provider;
+    }
+
+    private static String inputText(String key, String fallback) {
+        java.util.function.Function<String, String> provider = inputTextProvider;
+        if (provider == null) return fallback;
+        String value = provider.apply(key);
+        return value == null || value.length() == 0 ? fallback : value;
+    }
+
     private volatile PlatformImage lcd;
     private PlatformGraphics gc;
     private final Object lcdFrameLock = new Object();
@@ -267,7 +281,7 @@ public class MobilePlatform {
         java.awt.TextArea awtBox = new TextArea(text);
         java.awt.TextField awtField = new java.awt.TextField(text);
         final int COMP_H = 40;
-        java.awt.Label lab = new Label("Input text:");
+        java.awt.Label lab = new Label(inputText("input_text", "Input text:"));
         panel.add(lab);
         lab.setBounds(0, 0, panW, COMP_H);
         if (textBox != null) {
@@ -282,10 +296,10 @@ public class MobilePlatform {
             awtField.setCaretPosition(awtField.getText().length());
         }
 
-        java.awt.Button okBtn = new Button("Ok(F1)");
+        java.awt.Button okBtn = new Button(inputText("input_ok", "Ok(F1)"));
         panel.add(okBtn);
         okBtn.setBounds(panW / 2, panH - COMP_H, panW / 2, COMP_H - 4);
-        java.awt.Button cancelBtn = new Button("Cancel(F2)");
+        java.awt.Button cancelBtn = new Button(inputText("input_cancel", "Cancel(F2)"));
         panel.add(cancelBtn);
         cancelBtn.setBounds(0, panH - COMP_H, panW / 2, COMP_H - 4);
         ;
