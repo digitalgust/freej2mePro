@@ -239,12 +239,18 @@ public abstract class Canvas extends Displayable {
     }
 
     public void repaint(int x, int y, int pwidth, int pheight) {
+        if (pwidth <= 0 || pheight <= 0) return;
+        int left = Math.max(0, x);
+        int top = Math.max(0, y);
+        long right = Math.min((long) width, (long) x + pwidth);
+        long bottom = Math.min((long) height, (long) y + pheight);
+        if (right <= left || bottom <= top) return;
         synchronized (repaintLock) {
             repaintRequested = true;
-            repaintX = x;
-            repaintY = y;
-            repaintWidth = pwidth;
-            repaintHeight = pheight;
+            repaintX = left;
+            repaintY = top;
+            repaintWidth = (int) (right - left);
+            repaintHeight = (int) (bottom - top);
             repaintSerial++;
         }
         FreeJ2ME.getMobile().getJ2meSandBox().requestRepaint();

@@ -232,6 +232,7 @@ public class MobilePlatform {
 //	}
 
     public void flushGraphics(Image img, int x, int y, int width, int height) {
+        if (width <= 0 || height <= 0) return;
         synchronized (lcdFrameLock) {
             gc.flushGraphics(img, x, y, width, height);
         }

@@ -167,10 +167,17 @@ public class PlatformGraphics extends javax.microedition.lcdui.Graphics implemen
     }
 
     public void flushGraphics(Image image, int x, int y, int width, int height) {
-        // called by MobilePlatform.flushGraphics/repaint
+        // An empty dirty region has no pixels to flush.
+        if (width <= 0 || height <= 0) return;
         try {
-            BufferedImage sub = image.platformImage.getCanvas().getSubimage(x, y, width, height);
-            gc.drawImage(sub, x, y, null);
+            BufferedImage source = image.platformImage.getCanvas();
+            int left = Math.max(0, x);
+            int top = Math.max(0, y);
+            long right = Math.min((long) source.getWidth(), (long) x + width);
+            long bottom = Math.min((long) source.getHeight(), (long) y + height);
+            if (right <= left || bottom <= top) return;
+            BufferedImage sub = source.getSubimage(left, top, (int) (right - left), (int) (bottom - top));
+            gc.drawImage(sub, left, top, null);
         } catch (Exception e) {
             e.printStackTrace();
             //System.out.println("flushGraphics A:"+e.getMessage());
