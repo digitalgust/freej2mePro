@@ -18,6 +18,8 @@ public class PlatformImageTransform {
     public void reset() {
         transform.setToIdentity();
         transformType = 0;
+        width = 0;
+        height = 0;
         regionWidth = 0;
         regionHeight = 0;
         regionX = 0;

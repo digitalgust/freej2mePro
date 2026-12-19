@@ -222,6 +222,8 @@ public class PlatformImage extends javax.microedition.lcdui.Image {
         PlatformImageTransform pt = imageTransform.get();
         pt.reset();
         pt.transformType = transform;
+        pt.width = width;
+        pt.height = height;
         AffineTransform af = pt.transform;
 
         switch (transform) {
@@ -328,6 +330,8 @@ public class PlatformImage extends javax.microedition.lcdui.Image {
         PlatformImageTransform pt = imageTransform.get();
         pt.reset();
         pt.transformType = transform;
+        pt.width = width;
+        pt.height = height;
         AffineTransform af = pt.transform;
 
         switch (transform) {

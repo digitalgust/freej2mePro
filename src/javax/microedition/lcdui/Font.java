@@ -57,7 +57,7 @@ public final class Font
 	public int charsWidth(char[] ch, int offset, int length)
 	{
 		int len = 0;
-		for(int i=offset; i<ch.length+length; i++)
+		for(int i=offset; i<offset+length; i++)
 		{
 			if(i<ch.length) { len += charWidth(ch[i]); }
 		}
