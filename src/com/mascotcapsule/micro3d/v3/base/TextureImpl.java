@@ -83,7 +83,11 @@ public final class TextureImpl {
 		isMutable = false;
 	}
 
+	// Backend caches retire this texture after queued draws have finished.
+	volatile boolean disposed;
+
 	public void dispose() {
+		disposed = true;
 	}
 
 	public boolean isMutable() {

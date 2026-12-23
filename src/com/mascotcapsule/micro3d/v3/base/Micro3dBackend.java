@@ -27,6 +27,11 @@ import javax.microedition.lcdui.Graphics;
  * FrameState draws produced by {@link Engine}.
  */
 public interface Micro3dBackend {
+	/** Optional explicit cleanup. Flush methods must finish reading items before returning. */
+	interface Disposable {
+		void dispose();
+	}
+
 
 	/**
 	 * Bind a drawing target for the upcoming frame(s).

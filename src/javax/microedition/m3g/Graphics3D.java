@@ -55,6 +55,8 @@ public class Graphics3D {
     private final Vector<Transform> lightTransforms = new Vector<Transform>();
     private float[] depthBuffer;
     private final Hashtable morphedVertexBufferCache = new Hashtable();
+    private SpritePool spritePool;
+    private SoftwareMatrices softwareMatrices;
     private final Backend softwareBackend;
     private final Backend backend;
     static {
@@ -213,6 +215,8 @@ public class Graphics3D {
 
     public void releaseTarget() {
         backend.releaseTarget();
+        // A deferred backend (including its software replay) has consumed every draw.
+        if (spritePool != null) spritePool.release();
         target = null;
         depthBufferEnabled = false;
         depthBuffer = null;
@@ -240,9 +244,8 @@ public class Graphics3D {
         // local transforms of DESCENDANT nodes are accumulated during traversal.
         // (Mesh.setupRender in the RI uses s.toCamera directly, without
         // multiplying in the mesh composite.)
-        Transform combined = copyTransform(transform);
-
-        renderNodeWithTransform(node, combined);
+        // A sprite reads the input only while building its own billboard.
+        renderNodeWithTransform(node, node instanceof Sprite3D ? transform : copyTransform(transform));
     }
 
     /**
@@ -308,17 +311,36 @@ public class Graphics3D {
                 if (child instanceof Mesh || child instanceof Sprite3D || child instanceof Group) {
                     // Accumulate the child's own local transform, matching the
                     // reference traversal: child.toCamera = parent.toCamera * child.composite.
-                    Transform childCombined = copyTransform(combined);
-                    Transform childLocal = new Transform();
-                    child.getLocalCompositeTransform(childLocal);
-                    childCombined.postMultiply(childLocal);
-                    renderNodeWithTransform(child, childCombined);
+                    renderChild(child, combined);
                 }
             }
             return;
         }
 
         throw new IllegalArgumentException();
+    }
+
+    private void renderChild(Node child, Transform parent) {
+        // A sprite is a leaf. Its local/world matrices are consumed before
+        // visiting the next sibling. Groups still need their own recursion state.
+        Transform local;
+        Transform world;
+        if (child instanceof Sprite3D) {
+            if (spritePool == null) spritePool = new SpritePool();
+            local = spritePool.local;
+            world = spritePool.world;
+        } else {
+            local = new Transform();
+            world = parent == null ? local : new Transform();
+        }
+        child.getLocalCompositeTransform(local);
+        if (parent == null) {
+            renderNodeWithTransform(child, local);
+        } else {
+            world.set(parent);
+            world.postMultiply(local);
+            renderNodeWithTransform(child, world);
+        }
     }
 
     public void render(VertexBuffer vertices, IndexBuffer triangles, Appearance appearance, Transform transform) {
@@ -365,11 +387,7 @@ public class Graphics3D {
                 // explicit render(Node,Transform) entry point where the root node's
                 // local is intentionally skipped per the JSR-184 reference). Walk
                 // the subtree applying each node's local transform.
-                Transform childCombined = copyTransform(null); // identity base
-                Transform childLocal = new Transform();
-                child.getLocalCompositeTransform(childLocal);
-                childCombined.postMultiply(childLocal);
-                renderNodeWithTransform(child, childCombined);
+                renderChild(child, null);
             }
         }
     }
@@ -386,9 +404,9 @@ public class Graphics3D {
             return;
         }
 
-        Transform copy = copyTransform(transform);
         this.camera = camera;
-        this.cameraTransform.set(copy);
+        if (transform == null) cameraTransform.setIdentity();
+        else cameraTransform.set(transform);
     }
 
     public void setDepthRange(float Near, float Far) {
@@ -670,6 +688,14 @@ public class Graphics3D {
         }
     }
 
+    private static final class SoftwareMatrices {
+        final Transform identity = new Transform();
+        final Transform inverseScratch = new Transform();
+        final Transform modelView = new Transform();
+        final Transform modelViewProjection = new Transform();
+        final Transform[] textures = {new Transform(), new Transform()};
+    }
+
     private void renderTriangleStripsWithSoftwareBackend(VertexBuffer vertices, TriangleStripArray triangles, Appearance appearance, Transform transform) {
         renderTriangleStrips(vertices, triangles, appearance, transform);
     }
@@ -685,12 +711,15 @@ public class Graphics3D {
             throw new IllegalStateException();
         }
 
-        Transform projection = camera.getProjectionTransform(vieww, viewh);
-        Transform view = new Transform(cameraTransform);
-        view.invert();
-        Transform modelView = new Transform(view);
-        modelView.postMultiply(copyTransform(transform));
-        Transform modelViewProjection = new Transform(projection);
+        if (softwareMatrices == null) softwareMatrices = new SoftwareMatrices();
+        SoftwareMatrices matrices = softwareMatrices;
+        Transform modelView = matrices.modelView;
+        modelView.set(cameraTransform);
+        modelView.invert(matrices.inverseScratch);
+        Transform model = transform == null ? matrices.identity : transform;
+        modelView.postMultiply(model);
+        Transform modelViewProjection = matrices.modelViewProjection;
+        camera.writeProjection(vieww, viewh, modelViewProjection);
         modelViewProjection.postMultiply(modelView);
 
         VertexArray normalArray = vertices.getNormals();
@@ -710,7 +739,7 @@ public class Graphics3D {
         CompositingMode compositingMode = appearance != null ? appearance.getCompositingMode() : null;
         int defaultColor = resolveBaseColor(vertices, appearance);
 
-        ProjectedVertex[] projected = projectVertices(vertices, positionArray, normalArray, colorArray, texCoordArrays, positionScaleBias, texScaleBias, modelViewProjection, modelView, copyTransform(transform), appearance, defaultColor, textures, fog);
+        ProjectedVertex[] projected = projectVertices(vertices, positionArray, normalArray, colorArray, texCoordArrays, positionScaleBias, texScaleBias, modelViewProjection, modelView, model, appearance, defaultColor, textures, fog);
         int[] rawIndices = triangles.getRawIndices();
         int[] stripLengths = triangles.getStripLengths();
         int base = 0;
@@ -739,14 +768,29 @@ public class Graphics3D {
         // frustum (e.g. behind the camera, or in front of the near plane) is still
         // rasterized, producing stray overlays that the standard implementations
         // never draw (PogoRoo's "1-10" ScoreCard sprite was one such case).
+        if (spritePool == null) spritePool = new SpritePool();
+        if (transform == null) transform = spritePool.identity;
         if (!spriteOriginInsideFrustum(transform)) {
             return;
         }
-        SpriteRenderData spriteData = createSpriteRenderData(sprite, transform);
-        if (spriteData == null) {
+        Image2D image = sprite.getImage();
+        if (image == null) {
             return;
         }
-        render(spriteData.vertices, spriteData.triangles, spriteData.appearance, spriteData.transform, scope);
+
+        int cropWidth = sprite.getCropWidth();
+        int cropHeight = sprite.getCropHeight();
+        if (cropWidth == 0 || cropHeight == 0) {
+            return;
+        }
+
+        Appearance base = sprite.getAppearance();
+        if (base == null) return;
+        SpritePool.Slot slot = spritePool.prepare(sprite, base, image, cropWidth, cropHeight,
+                backend == softwareBackend);
+        if (slot == null) return;
+        setSpriteBillboard(slot.billboard, transform);
+        render(slot.vertices, spritePool.triangles, slot.appearance, slot.billboard, scope);
     }
 
     /**
@@ -763,152 +807,26 @@ public class Graphics3D {
         float ox = m[3], oy = m[7], oz = m[11]; // origin = translation column (row-major)
 
         // view = inverse(cameraTransform); transform origin into camera space
-        Transform view = new Transform(cameraTransform);
-        view.invert();
+        Transform view = spritePool.view;
+        view.set(cameraTransform);
+        view.invert(spritePool.inverseScratch);
         float[] vm = view.getMatrix();
         float cx = vm[0]*ox + vm[1]*oy + vm[2]*oz + vm[3];
         float cy = vm[4]*ox + vm[5]*oy + vm[6]*oz + vm[7];
         float cz = vm[8]*ox + vm[9]*oy + vm[10]*oz + vm[11];
 
         // Apply the camera projection to the camera-space origin.
-        Transform proj = camera.getProjectionTransform(vieww, viewh);
+        Transform proj = spritePool.projection;
+        camera.writeProjection(vieww, viewh, proj);
         float[] pm = proj.getMatrix();
-        float clipX = pm[0]*cx + pm[1]*cy + pm[2]*cz + pm[3];
-        float clipY = pm[4]*cx + pm[5]*cy + pm[6]*cz + pm[7];
         float clipZ = pm[8]*cx + pm[9]*cy + pm[10]*cz + pm[11];
         float clipW = pm[12]*cx + pm[13]*cy + pm[14]*cz + pm[15];
 
         return clipW > 0f && -clipW <= clipZ && clipZ <= clipW;
     }
 
-    private SpriteRenderData createSpriteRenderData(Sprite3D sprite, Transform transform) {
-        Image2D image = sprite.getImage();
-        if (image == null) {
-            return null;
-        }
-
-        int cropWidth = sprite.getCropWidth();
-        int cropHeight = sprite.getCropHeight();
-        if (cropWidth == 0 || cropHeight == 0) {
-            return null;
-        }
-
-        // Reference m3gGetSpriteCoordinates (m3g_sprite.c) builds the sprite quad from
-        // unit camera-space vectors, so a scaled sprite is a 1.0 x 1.0 world-space quad
-        // regardless of the crop rectangle's aspect ratio (the crop only selects a
-        // sub-rectangle of the texture). The previous code normalized width and height
-        // by max(image.getWidth(), image.getHeight()) (imageSpan), which produced the
-        // wrong aspect ratio whenever the crop was not square (e.g. PogoRoo's 128x64
-        // ScoreCard was rendered too wide / too short). Use a unit quad here.
-        float halfWidth = 0.5f;
-        float halfHeight = 0.5f;
-        if (!sprite.isScaled()) {
-            // Unscaled sprites are defined in screen space; for now reuse the scaled path.
-            halfWidth *= 0.5f;
-            halfHeight *= 0.5f;
-        }
-
-        float u0 = sprite.getCropX() / (float) image.getWidth();
-        float v0 = sprite.getCropY() / (float) image.getHeight();
-        float u1 = (sprite.getCropX() + cropWidth) / (float) image.getWidth();
-        float v1 = (sprite.getCropY() + cropHeight) / (float) image.getHeight();
-
-        VertexArray positions = new VertexArray(4, 3, 2);
-        positions.set(0, 4, toFixedPointPositions(halfWidth, halfHeight));
-        VertexArray texCoords = new VertexArray(4, 2, 2);
-        texCoords.set(0, 4, toFixedPointTexCoords(u0, v0, u1, v1));
-
-        VertexBuffer vertices = new VertexBuffer();
-        vertices.setPositions(positions, 1f / 4096f, null);
-        vertices.setTexCoords(0, texCoords, 1f / 4096f, null);
-        vertices.setDefaultColor((((int) (sprite.getAlphaFactor() * 255f)) & 0xFF) << 24 | 0x00FFFFFF);
-
-        Appearance appearance = createSpriteAppearance(sprite, image);
-        if (appearance == null) {
-            return null;
-        }
-
-        Transform billboardTransform = createSpriteBillboardTransform(transform);
-        return new SpriteRenderData(vertices, new TriangleStripArray(0, new int[]{4}), appearance, billboardTransform);
-    }
-
-    private short[] toFixedPointPositions(float halfWidth, float halfHeight) {
-        return new short[]{
-                (short) clamp(Math.round(-halfWidth * 4096f), Short.MIN_VALUE, Short.MAX_VALUE),
-                (short) clamp(Math.round(halfHeight * 4096f), Short.MIN_VALUE, Short.MAX_VALUE),
-                0,
-                (short) clamp(Math.round(halfWidth * 4096f), Short.MIN_VALUE, Short.MAX_VALUE),
-                (short) clamp(Math.round(halfHeight * 4096f), Short.MIN_VALUE, Short.MAX_VALUE),
-                0,
-                (short) clamp(Math.round(-halfWidth * 4096f), Short.MIN_VALUE, Short.MAX_VALUE),
-                (short) clamp(Math.round(-halfHeight * 4096f), Short.MIN_VALUE, Short.MAX_VALUE),
-                0,
-                (short) clamp(Math.round(halfWidth * 4096f), Short.MIN_VALUE, Short.MAX_VALUE),
-                (short) clamp(Math.round(-halfHeight * 4096f), Short.MIN_VALUE, Short.MAX_VALUE),
-                0
-        };
-    }
-
-    private short[] toFixedPointTexCoords(float u0, float v0, float u1, float v1) {
-        return new short[]{
-                (short) clamp(Math.round(u0 * 4096f), Short.MIN_VALUE, Short.MAX_VALUE),
-                (short) clamp(Math.round(v0 * 4096f), Short.MIN_VALUE, Short.MAX_VALUE),
-                (short) clamp(Math.round(u1 * 4096f), Short.MIN_VALUE, Short.MAX_VALUE),
-                (short) clamp(Math.round(v0 * 4096f), Short.MIN_VALUE, Short.MAX_VALUE),
-                (short) clamp(Math.round(u0 * 4096f), Short.MIN_VALUE, Short.MAX_VALUE),
-                (short) clamp(Math.round(v1 * 4096f), Short.MIN_VALUE, Short.MAX_VALUE),
-                (short) clamp(Math.round(u1 * 4096f), Short.MIN_VALUE, Short.MAX_VALUE),
-                (short) clamp(Math.round(v1 * 4096f), Short.MIN_VALUE, Short.MAX_VALUE)
-        };
-    }
-
-    private Appearance createSpriteAppearance(Sprite3D sprite, Image2D image) {
-        // Per JSR-184 (and as KEmulator / the reference implementation do), a sprite
-        // whose Appearance is null must not be rendered at all. Previously this method
-        // fabricated a default Appearance for such sprites, which is what caused the
-        // PogoRoo "1-10" ScoreCard (a sprite authored with no Appearance in pogoroo.m3g)
-        // to be drawn on top of the scene. Return null here so createSpriteRenderData
-        // skips it, matching the standard implementations.
-        Appearance base = sprite.getAppearance();
-        if (base == null) {
-            return null;
-        }
-
-        Texture2D texture;
-        try {
-            texture = new Texture2D(image);
-        } catch (IllegalArgumentException e) {
-            return null;
-        }
-        texture.setBlending(Texture2D.FUNC_REPLACE);
-        texture.setWrapping(Texture2D.WRAP_CLAMP, Texture2D.WRAP_CLAMP);
-        texture.setFiltering(Texture2D.FILTER_BASE_LEVEL, Texture2D.FILTER_LINEAR);
-
-        Appearance appearance = new Appearance();
-        appearance.setCompositingMode(base.getCompositingMode());
-        appearance.setFog(base.getFog());
-        appearance.setMaterial(base.getMaterial());
-        appearance.setPolygonMode(base.getPolygonMode());
-        appearance.setLayer(base.getLayer());
-        // If the sprite's Appearance has no explicit CompositingMode, the rasterizer's
-        // "compositingMode == null" branch writes every pixel (FUNC_REPLACE) without
-        // honouring texture alpha, turning any transparent texels into a solid block.
-        // Default to ALPHA blending so transparent texels stay transparent.
-        if (appearance.getCompositingMode() == null) {
-            CompositingMode defaultMode = new CompositingMode();
-            defaultMode.setBlending(CompositingMode.ALPHA);
-            appearance.setCompositingMode(defaultMode);
-        }
-        appearance.setTexture(0, texture);
-        return appearance;
-    }
-
-    private Transform createSpriteBillboardTransform(Transform transform) {
-        Transform billboard = new Transform();
-        if (transform == null) {
-            return billboard;
-        }
-
+    private void setSpriteBillboard(Transform billboard, Transform transform) {
+        billboard.setIdentity();
         float[] matrix = transform.getMatrix();
         float tx = matrix[3];
         float ty = matrix[7];
@@ -939,7 +857,6 @@ public class Graphics3D {
         billboardMatrix[9] = (cameraMatrix[9] / safeCameraSy) * safeSy;
         billboardMatrix[10] = (cameraMatrix[10] / safeCameraSz) * safeSz;
         billboardMatrix[11] = tz;
-        return billboard;
     }
 
     private VertexBuffer createMorphedVertexBuffer(MorphingMesh mesh) {
@@ -1709,9 +1626,9 @@ public class Graphics3D {
             info.wrapT = texture.getWrappingT();
             info.blending = texture.getBlending();
             info.blendColor = texture.getBlendColor() | 0xFF000000;
-            Transform textureTransform = new Transform();
+            Transform textureTransform = softwareMatrices.textures[unit];
             texture.getCompositeTransform(textureTransform);
-            info.transformMatrix = textureTransform.getMatrix().clone();
+            info.transformMatrix = textureTransform.getMatrix();
             infos[unit] = info;
         }
         return infos;
@@ -2091,17 +2008,150 @@ public class Graphics3D {
     private static final int CLIP_NEAR = 4;
     private static final int CLIP_FAR = 5;
 
-    private static final class SpriteRenderData {
-        final VertexBuffer vertices;
-        final TriangleStripArray triangles;
-        final Appearance appearance;
-        final Transform transform;
+    // One slot per outstanding draw, never keyed by sprite or image identity.
+    // Only the synchronous software backend can reuse a slot before releaseTarget.
+    private static final class SpritePool {
+        private static final int MAX_RETAINED = 256;
+        private static final float SCALE = 1f / 4096f;
+        final TriangleStripArray triangles = new TriangleStripArray(0, new int[]{4});
+        // Crop affects UVs only. Preserve the unit quad and the half-size unscaled path.
+        final VertexArray scaled = positions((short) 2048);
+        final VertexArray unscaled = positions((short) 1024);
+        final Vector<Slot> slots = new Vector<Slot>();
+        final short[] uv = new short[8];
+        final Transform identity = new Transform();
+        final Transform local = new Transform();
+        final Transform world = new Transform();
+        final Transform view = new Transform();
+        final Transform inverseScratch = new Transform();
+        final Transform projection = new Transform();
+        // Texture2D requires a valid image, even while its slot is idle.
+        final Image2D empty = new Image2D(Image2D.RGBA, 1, 1);
+        int used;
 
-        SpriteRenderData(VertexBuffer vertices, TriangleStripArray triangles, Appearance appearance, Transform transform) {
-            this.vertices = vertices;
-            this.triangles = triangles;
-            this.appearance = appearance;
-            this.transform = transform;
+        private static final class Slot {
+            final VertexBuffer vertices = new VertexBuffer();
+            final VertexArray texCoords = new VertexArray(4, 2, 2);
+
+            final Appearance appearance = new Appearance();
+            final Texture2D texture;
+            final Transform billboard = new Transform();
+            final CompositingMode alpha = new CompositingMode();
+            CompositingMode compositing;
+            Fog fog;
+            Material material;
+            PolygonMode polygon;
+
+            Slot(Image2D empty) {
+                vertices.setTexCoords(0, texCoords, SCALE, null);
+                texture = new Texture2D(empty);
+                texture.setBlending(Texture2D.FUNC_REPLACE);
+                texture.setWrapping(Texture2D.WRAP_CLAMP, Texture2D.WRAP_CLAMP);
+                texture.setFiltering(Texture2D.FILTER_BASE_LEVEL, Texture2D.FILTER_LINEAR);
+                appearance.setTexture(0, texture);
+                alpha.setBlending(CompositingMode.ALPHA);
+            }
+
+            // The game may mutate even the same material/mode before the GL
+            // backend consumes this draw. Keep only the scalar render state.
+            void snapshot(Appearance base) {
+                appearance.setLayer(base.getLayer());
+                CompositingMode c = base.getCompositingMode();
+                if (c != null) {
+                    if (compositing == null) compositing = new CompositingMode();
+                    compositing.setAlphaThreshold(c.getAlphaThreshold());
+                    compositing.setBlending(c.getBlending());
+                    compositing.setAlphaWriteEnable(c.isAlphaWriteEnabled());
+                    compositing.setColorWriteEnable(c.isColorWriteEnabled());
+                    compositing.setDepthTestEnable(c.isDepthTestEnabled());
+                    compositing.setDepthWriteEnable(c.isDepthWriteEnabled());
+                    compositing.setDepthOffset(c.getDepthOffsetFactor(), c.getDepthOffsetUnits());
+                }
+                appearance.setCompositingMode(c == null ? alpha : compositing);
+
+                Fog f = base.getFog();
+                if (f != null) {
+                    if (fog == null) fog = new Fog();
+                    fog.setColor(f.getColor());
+                    fog.setDensity(f.getDensity());
+                    fog.setLinear(f.getNearDistance(), f.getFarDistance());
+                    fog.setMode(f.getMode());
+                }
+                appearance.setFog(f == null ? null : fog);
+
+                Material m = base.getMaterial();
+                if (m != null) {
+                    if (material == null) material = new Material();
+                    material.setColor(Material.AMBIENT, m.getColor(Material.AMBIENT));
+                    material.setColor(Material.DIFFUSE, m.getColor(Material.DIFFUSE));
+                    material.setColor(Material.EMISSIVE, m.getColor(Material.EMISSIVE));
+                    material.setColor(Material.SPECULAR, m.getColor(Material.SPECULAR));
+                    material.setShininess(m.getShininess());
+                    material.setVertexColorTrackingEnable(m.isVertexColorTrackingEnabled());
+                }
+                appearance.setMaterial(m == null ? null : material);
+
+                PolygonMode p = base.getPolygonMode();
+                if (p != null) {
+                    if (polygon == null) polygon = new PolygonMode();
+                    polygon.setCulling(p.getCulling());
+                    polygon.setShading(p.getShading());
+                    polygon.setWinding(p.getWinding());
+                    polygon.setLocalCameraLightingEnable(p.isLocalCameraLightingEnabled());
+                    polygon.setPerspectiveCorrectionEnable(p.isPerspectiveCorrectionEnabled());
+                    polygon.setTwoSidedLightingEnable(p.isTwoSidedLightingEnabled());
+                }
+                appearance.setPolygonMode(p == null ? null : polygon);
+            }
+        }
+
+        private static VertexArray positions(short h) {
+            short n = (short) -h;
+            VertexArray result = new VertexArray(4, 3, 2);
+            result.set(0, 4, new short[]{n, h, 0, h, h, 0, n, n, 0, h, n, 0});
+            return result;
+        }
+
+        private static short fixed(float value) {
+            return (short) clamp(Math.round(value * 4096f), Short.MIN_VALUE, Short.MAX_VALUE);
+        }
+
+        void release() {
+            for (int i = 0; i < used; i++) slots.elementAt(i).texture.setImage(empty);
+            used = 0;
+        }
+
+        Slot prepare(Sprite3D sprite, Appearance base, Image2D image, int cropWidth, int cropHeight,
+                     boolean immediate) {
+            // Each queued draw needs its own UVs and alpha, even for the same sprite.
+            // Beyond the retention limit use temporary slots, never wrap a live slot.
+            int index = immediate ? 0 : used;
+            Slot slot;
+            if (index < slots.size()) {
+                slot = slots.elementAt(index);
+            } else {
+                slot = new Slot(empty);
+                if (index < MAX_RETAINED) slots.addElement(slot);
+            }
+            try {
+                slot.texture.setImage(image);
+            } catch (IllegalArgumentException invalidSize) {
+                return null;
+            }
+            if (index < MAX_RETAINED) used = index + 1;
+            slot.snapshot(base);
+            float u0 = sprite.getCropX() / (float) image.getWidth();
+            float v0 = sprite.getCropY() / (float) image.getHeight();
+            float u1 = (sprite.getCropX() + cropWidth) / (float) image.getWidth();
+            float v1 = (sprite.getCropY() + cropHeight) / (float) image.getHeight();
+            uv[0] = uv[4] = fixed(u0);
+            uv[1] = uv[3] = fixed(v0);
+            uv[2] = uv[6] = fixed(u1);
+            uv[5] = uv[7] = fixed(v1);
+            slot.texCoords.set(0, 4, uv); // VertexArray copies the values.
+            slot.vertices.setPositions(sprite.isScaled() ? scaled : unscaled, SCALE, null);
+            slot.vertices.setDefaultColor((((int) (sprite.getAlphaFactor() * 255f)) & 0xFF) << 24 | 0x00FFFFFF);
+            return slot;
         }
     }
 

@@ -21,7 +21,6 @@ package com.mascotcapsule.micro3d.v3;
 
 import com.mascotcapsule.micro3d.v3.base.Engine;
 import com.mascotcapsule.micro3d.v3.base.MathUtil;
-import com.mascotcapsule.micro3d.v3.base.TextureImpl;
 
 class RenderProxy {
 
@@ -43,23 +42,12 @@ class RenderProxy {
 	}
 
 	static void setTextureArray(Engine engine, Texture[] textures) {
-		if (textures != null) {
-			int len = textures.length;
-			if (len > 0) {
-				if (len > 16) {
-					len = 16;
-				}
-				TextureImpl[] texArray = new TextureImpl[len];
-				for (int i = 0; i < len; i++) {
-					Texture texture = textures[i];
-					if (texture == null) {
-						throw new NullPointerException();
-					}
-					texArray[i] = texture.impl;
-				}
-				engine.setTextureArray(texArray);
-			}
+		int len = textures == null ? 0 : Math.min(textures.length, engine.env.textures.length);
+		for (int i = 0; i < len; i++) {
+			if (textures[i] == null) throw new NullPointerException();
 		}
+		engine.setTextureCount(len);
+		for (int i = 0; i < len; i++) engine.env.textures[i] = textures[i].impl;
 	}
 
 	static void setEffects(Engine engine, Effect3D effect) {
@@ -96,6 +84,7 @@ class RenderProxy {
 			engine.setSphereTexture(specular.impl);
 		} else {
 			attrs &= ~Graphics3D.ENV_ATTR_SPHERE_MAP;
+			engine.setSphereTexture(null);
 		}
 
 		engine.setAttribute(attrs);
@@ -125,11 +114,12 @@ class RenderProxy {
 	static void setAffineArray(Engine engine, AffineTrans[] affineArray) {
 		if (affineArray != null) {
 			int len = affineArray.length;
-			float[] transArray = new float[len * 12];
+			float[] transArray = engine.prepareMatrices(len * 12);
 			for (int i = 0; i < len; i++) {
 				getViewTrans(affineArray[i], transArray, i);
 			}
-			engine.setViewTransArray(transArray);
+		} else {
+			engine.setViewTransArray(null);
 		}
 	}
 }

@@ -40,6 +40,47 @@ public class Engine {
 	public final FrameState env = new FrameState();
 	private final Micro3dBackend backend;
 	private float[] matrices;
+	private final float[] spriteVertex = new float[24], spriteMvp = new float[16];
+
+	// Only completed draws enter the pool. A burst may submit more than
+	// these limits, but cannot permanently retain all its direct buffers.
+	private final FrameState.FigureItem[] figures = new FrameState.FigureItem[128];
+	private final FrameState.PrimitiveItem[] primitives = new FrameState.PrimitiveItem[256];
+	private int figureCount, primitiveCount;
+	private long pooledBytes;
+	private static final int MAX_POOL_BYTES = 8 * 1024 * 1024;
+
+	private static FloatBuffer floats(FloatBuffer buffer, int size) {
+		if (buffer == null || buffer.capacity() < size) return BufferUtils.createFloatBuffer(size);
+		buffer.clear();
+		buffer.limit(size);
+		return buffer;
+	}
+
+	private static ByteBuffer bytes(ByteBuffer buffer, int size) {
+		if (buffer == null || buffer.capacity() < size) return BufferUtils.createByteBuffer(size);
+		buffer.clear();
+		buffer.limit(size);
+		return buffer;
+	}
+
+	private static long size(FloatBuffer vertices, FloatBuffer normals) {
+		return 4L * vertices.capacity() + (normals == null ? 0L : 4L * normals.capacity());
+	}
+
+	private static long size(FrameState.PrimitiveItem p) {
+		return size(p.vertices, p.normalStorage)
+				+ (p.colorStorage == null ? 0 : p.colorStorage.capacity())
+				+ (p.uvStorage == null ? 0 : p.uvStorage.capacity());
+	}
+
+	private FrameState.PrimitiveItem takePrimitive() {
+		if (primitiveCount == 0) return new FrameState.PrimitiveItem(0, null, null, null, null, null);
+		FrameState.PrimitiveItem item = primitives[--primitiveCount];
+		primitives[primitiveCount] = null;
+		pooledBytes -= size(item);
+		return item;
+	}
 
 	public Engine(Micro3dBackend backend) {
 		this.backend = backend;
@@ -56,21 +97,25 @@ public class Engine {
 	}
 
 	public void setTexture(TextureImpl tex) {
-		if (tex == null) {
-			return;
-		}
+		setTextureCount(tex == null ? 0 : 1);
 		env.textures[0] = tex;
+	}
+
+	public void setTextureCount(int len) {
+		for (int i = len; i < env.texturesLen; i++) env.textures[i] = null;
+		env.texturesLen = len;
 		env.textureIdx = 0;
-		env.texturesLen = 1;
 	}
 
 	public void setTextureArray(TextureImpl[] tex) {
-		if (tex == null) {
-			return;
-		}
-		int len = Math.min(tex.length, env.textures.length);
-		System.arraycopy(tex, 0, env.textures, 0, len);
-		env.texturesLen = len;
+		int len = tex == null ? 0 : Math.min(tex.length, env.textures.length);
+		setTextureCount(len);
+		if (len > 0) System.arraycopy(tex, 0, env.textures, 0, len);
+	}
+
+	public float[] prepareMatrices(int length) {
+		if (matrices == null || matrices.length != length) matrices = new float[length];
+		return matrices;
 	}
 
 	public void setViewTransArray(float[] m) {
@@ -101,9 +146,7 @@ public class Engine {
 	}
 
 	public void setSphereTexture(TextureImpl tex) {
-		if (tex != null) {
-			env.specular = tex;
-		}
+		env.specular = tex;
 	}
 
 	public void setToonParam(int threshold, int high, int low) {
@@ -204,20 +247,26 @@ public class Engine {
 	/** Post a Figure for rendering (snapshots the current environment). */
 	public void postFigure(FigureImpl figure) {
 		Model model = figure.model;
-		FloatBuffer vertices = BufferUtils.createFloatBuffer(model.vertexArrayCapacity);
-		FloatBuffer normals = null;
-		if (model.originalNormals != null) {
-			normals = BufferUtils.createFloatBuffer(model.vertexArrayCapacity);
+		FrameState.FigureItem item;
+		if (figureCount == 0) {
+			item = new FrameState.FigureItem(null, null, null, null);
+		} else {
+			item = figures[--figureCount];
+			figures[figureCount] = null;
+			pooledBytes -= size(item.vertices, item.normalStorage);
 		}
-		figure.fillBuffers(vertices, normals);
-
-		TextureImpl[] texs = null;
+		item.vertices = floats(item.vertices, model.vertexArrayCapacity);
+		item.normals = model.originalNormals == null ? null
+				: (item.normalStorage = floats(item.normalStorage, model.vertexArrayCapacity));
+		// Always expand the current pose and pattern, even for the same model.
+		figure.fillBuffers(item.vertices, item.normals);
+		item.model = model;
 		int len = env.texturesLen;
-		if (len > 0) {
-			texs = new TextureImpl[len];
-			System.arraycopy(env.textures, 0, texs, 0, len);
+		if (len == 0) item.textures = null;
+		else {
+			if (item.textures == null || item.textures.length != len) item.textures = new TextureImpl[len];
+			System.arraycopy(env.textures, 0, item.textures, 0, len);
 		}
-		FrameState.FigureItem item = new FrameState.FigureItem(model, texs, vertices, normals);
 		item.capture(env);
 		env.items.addElement(item);
 	}
@@ -236,6 +285,7 @@ public class Engine {
 			throw new IllegalArgumentException();
 		}
 		int numPrimitives = command >> 16 & 0xff;
+		FrameState.PrimitiveItem item = takePrimitive();
 		FloatBuffer vcBuf;
 		FloatBuffer ncBuf = null;
 		ByteBuffer tcBuf = null;
@@ -243,19 +293,19 @@ public class Engine {
 		switch ((command & 0x7000000)) {
 			case Graphics3D.PRIMITVE_POINTS: {
 				int vcLen = numPrimitives * 3;
-				vcBuf = BufferUtils.createFloatBuffer(vcLen);
+				vcBuf = floats(item.vertices, vcLen);
 				for (int i = 0; i < vcLen; i++) {
 					vcBuf.put(vertices[vo++]);
 				}
 
 				if ((command & PDATA_COLOR_MASK) == Graphics3D.PDATA_COLOR_PER_COMMAND) {
-					colorBuf = BufferUtils.createByteBuffer(3);
+					colorBuf = item.colorStorage = bytes(item.colorStorage, 3);
 					int color = colors[co];
 					colorBuf.put((byte) (color >> 16 & 0xFF));
 					colorBuf.put((byte) (color >> 8 & 0xFF));
 					colorBuf.put((byte) (color & 0xFF));
 				} else if ((command & PDATA_COLOR_MASK) != Graphics3D.PDATA_COLOR_NONE) {
-					colorBuf = BufferUtils.createByteBuffer(vcLen);
+					colorBuf = item.colorStorage = bytes(item.colorStorage, vcLen);
 					for (int i = 0; i < numPrimitives; i++) {
 						int color = colors[co++];
 						colorBuf.put((byte) (color >> 16 & 0xFF));
@@ -269,19 +319,19 @@ public class Engine {
 			}
 			case Graphics3D.PRIMITVE_LINES: {
 				int vcLen = numPrimitives * 2 * 3;
-				vcBuf = BufferUtils.createFloatBuffer(vcLen);
+				vcBuf = floats(item.vertices, vcLen);
 				for (int i = 0; i < vcLen; i++) {
 					vcBuf.put(vertices[vo++]);
 				}
 
 				if ((command & PDATA_COLOR_MASK) == Graphics3D.PDATA_COLOR_PER_COMMAND) {
-					colorBuf = BufferUtils.createByteBuffer(3);
+					colorBuf = item.colorStorage = bytes(item.colorStorage, 3);
 					int color = colors[co];
 					colorBuf.put((byte) (color >> 16 & 0xFF));
 					colorBuf.put((byte) (color >> 8 & 0xFF));
 					colorBuf.put((byte) (color & 0xFF));
 				} else if ((command & PDATA_COLOR_MASK) != Graphics3D.PDATA_COLOR_NONE) {
-					colorBuf = BufferUtils.createByteBuffer(vcLen);
+					colorBuf = item.colorStorage = bytes(item.colorStorage, vcLen);
 					for (int i = 0; i < numPrimitives; i++) {
 						int color = colors[co++];
 						byte r = (byte) (color >> 16 & 0xFF);
@@ -297,12 +347,12 @@ public class Engine {
 			}
 			case Graphics3D.PRIMITVE_TRIANGLES: {
 				int vcLen = numPrimitives * 3 * 3;
-				vcBuf = BufferUtils.createFloatBuffer(vcLen);
+				vcBuf = floats(item.vertices, vcLen);
 				for (int i = 0; i < vcLen; i++) {
 					vcBuf.put(vertices[vo++]);
 				}
 				if ((command & PDATA_NORMAL_MASK) == Graphics3D.PDATA_NORMAL_PER_FACE) {
-					ncBuf = BufferUtils.createFloatBuffer(vcLen);
+					ncBuf = item.normalStorage = floats(item.normalStorage, vcLen);
 					for (int end = no + numPrimitives * 3; no < end; ) {
 						float x = normals[no++];
 						float y = normals[no++];
@@ -312,7 +362,7 @@ public class Engine {
 						ncBuf.put(x).put(y).put(z);
 					}
 				} else if ((command & PDATA_NORMAL_MASK) == Graphics3D.PDATA_NORMAL_PER_VERTEX) {
-					ncBuf = BufferUtils.createFloatBuffer(vcLen);
+					ncBuf = item.normalStorage = floats(item.normalStorage, vcLen);
 					for (int end = no + vcLen; no < end; ) {
 						ncBuf.put(normals[no++]);
 					}
@@ -323,19 +373,19 @@ public class Engine {
 						return;
 					}
 					int tcLen = numPrimitives * 3 * 2;
-					tcBuf = BufferUtils.createByteBuffer(tcLen);
+					tcBuf = item.uvStorage = bytes(item.uvStorage, tcLen);
 					for (int i = 0; i < tcLen; i++) {
 						tcBuf.put((byte) textureCoords[to++]);
 					}
 				}
 				if ((command & PDATA_COLOR_MASK) == Graphics3D.PDATA_COLOR_PER_COMMAND) {
-					colorBuf = BufferUtils.createByteBuffer(3);
+					colorBuf = item.colorStorage = bytes(item.colorStorage, 3);
 					int color = colors[co];
 					colorBuf.put((byte) (color >> 16 & 0xFF));
 					colorBuf.put((byte) (color >> 8 & 0xFF));
 					colorBuf.put((byte) (color & 0xFF));
 				} else if ((command & PDATA_COLOR_MASK) != Graphics3D.PDATA_COLOR_NONE) {
-					colorBuf = BufferUtils.createByteBuffer(vcLen);
+					colorBuf = item.colorStorage = bytes(item.colorStorage, vcLen);
 					for (int i = 0; i < numPrimitives; i++) {
 						int color = colors[co++];
 						byte r = (byte) (color >> 16 & 0xFF);
@@ -351,7 +401,7 @@ public class Engine {
 				break;
 			}
 			case Graphics3D.PRIMITVE_QUADS: {
-				vcBuf = BufferUtils.createFloatBuffer(numPrimitives * 6 * 3);
+				vcBuf = floats(item.vertices, numPrimitives * 6 * 3);
 				for (int i = 0; i < numPrimitives; i++) {
 					int offset = vo + i * 4 * 3;
 					int pos = offset;
@@ -365,7 +415,7 @@ public class Engine {
 					vcBuf.put(vertices[pos++]).put(vertices[pos++]).put(vertices[pos]);   // C
 				}
 				if ((command & PDATA_NORMAL_MASK) == Graphics3D.PDATA_NORMAL_PER_FACE) {
-					ncBuf = BufferUtils.createFloatBuffer(numPrimitives * 6 * 3);
+					ncBuf = item.normalStorage = floats(item.normalStorage, numPrimitives * 6 * 3);
 					for (int end = no + numPrimitives * 3; no < end; ) {
 						float x = normals[no++];
 						float y = normals[no++];
@@ -378,7 +428,7 @@ public class Engine {
 						ncBuf.put(x).put(y).put(z);
 					}
 				} else if ((command & PDATA_NORMAL_MASK) == Graphics3D.PDATA_NORMAL_PER_VERTEX) {
-					ncBuf = BufferUtils.createFloatBuffer(numPrimitives * 6 * 3);
+					ncBuf = item.normalStorage = floats(item.normalStorage, numPrimitives * 6 * 3);
 					for (int i = 0; i < numPrimitives; i++) {
 						int offset = no + i * 4 * 3;
 						int pos = offset;
@@ -397,7 +447,7 @@ public class Engine {
 					if (env.getTexture() == null) {
 						return;
 					}
-					tcBuf = BufferUtils.createByteBuffer(numPrimitives * 6 * 2);
+					tcBuf = item.uvStorage = bytes(item.uvStorage, numPrimitives * 6 * 2);
 					for (int i = 0; i < numPrimitives; i++) {
 						int offset = to + i * 4 * 2;
 						int pos = offset;
@@ -412,13 +462,13 @@ public class Engine {
 					}
 				}
 				if ((command & PDATA_COLOR_MASK) == Graphics3D.PDATA_COLOR_PER_COMMAND) {
-					colorBuf = BufferUtils.createByteBuffer(3);
+					colorBuf = item.colorStorage = bytes(item.colorStorage, 3);
 					int color = colors[co];
 					colorBuf.put((byte) (color >> 16 & 0xFF));
 					colorBuf.put((byte) (color >> 8 & 0xFF));
 					colorBuf.put((byte) (color & 0xFF));
 				} else if ((command & PDATA_COLOR_MASK) != Graphics3D.PDATA_COLOR_NONE) {
-					colorBuf = BufferUtils.createByteBuffer(numPrimitives * 6 * 3);
+					colorBuf = item.colorStorage = bytes(item.colorStorage, numPrimitives * 6 * 3);
 					for (int i = 0; i < numPrimitives; i++) {
 						int color = colors[co++];
 						byte r = (byte) (color >> 16 & 0xFF);
@@ -445,10 +495,10 @@ public class Engine {
 					return;
 				}
 
-				float[] vertex = new float[6 * 4];
+				float[] vertex = spriteVertex;
 
-				vcBuf = BufferUtils.createFloatBuffer(numPrimitives * 6 * 4);
-				tcBuf = BufferUtils.createByteBuffer(numPrimitives * 6 * 2);
+				vcBuf = floats(item.vertices, numPrimitives * 6 * 4);
+				tcBuf = item.uvStorage = bytes(item.uvStorage, numPrimitives * 6 * 2);
 				int angle = 0;
 				float halfWidth = 0;
 				float halfHeight = 0;
@@ -456,7 +506,7 @@ public class Engine {
 				byte ty0 = 0;
 				byte tx1 = 0;
 				byte ty1 = 0;
-				float[] mvp = new float[16];
+				float[] mvp = spriteMvp;
 				MathUtil.multiplyMM(mvp, env.projMatrix, env.viewMatrix);
 				for (int i = 0; i < numPrimitives; i++) {
 					vertex[4] = vertices[vo++];
@@ -521,16 +571,51 @@ public class Engine {
 			default:
 				throw new IllegalArgumentException();
 		}
-		TextureImpl texture = env.getTexture();
-		FrameState.PrimitiveItem item = new FrameState.PrimitiveItem(
-				command, vcBuf, ncBuf, tcBuf, colorBuf, texture);
+		item.command = command;
+		item.vertices = vcBuf;
+		item.normals = ncBuf;
+		item.texCoords = tcBuf;
+		item.colors = colorBuf;
+		item.texture = tcBuf == null ? null : env.getTexture();
 		item.capture(env);
 		env.items.addElement(item);
 	}
 
 	/** Clear the queued draw items without flushing (used on reset). */
 	public void resetQueue() {
+		for (int i = env.items.size() - 1; i >= 0; i--) {
+			FrameState.DrawItem draw = env.items.elementAt(i);
+			draw.specular = null;
+			if (draw instanceof FrameState.FigureItem) {
+				FrameState.FigureItem f = (FrameState.FigureItem) draw;
+				f.model = null;
+				if (f.textures != null) java.util.Arrays.fill(f.textures, null);
+				long bytes = size(f.vertices, f.normalStorage);
+				if (figureCount < figures.length && pooledBytes + bytes <= MAX_POOL_BYTES) {
+					figures[figureCount++] = f;
+					pooledBytes += bytes;
+				}
+			} else {
+				FrameState.PrimitiveItem p = (FrameState.PrimitiveItem) draw;
+				p.texture = null;
+				long bytes = size(p);
+				if (primitiveCount < primitives.length && pooledBytes + bytes <= MAX_POOL_BYTES) {
+					primitives[primitiveCount++] = p;
+					pooledBytes += bytes;
+				}
+			}
+		}
 		env.items.clear();
+	}
+
+	public void dispose() {
+		resetQueue();
+		env.reset(0, 0);
+		matrices = null;
+		java.util.Arrays.fill(figures, null);
+		java.util.Arrays.fill(primitives, null);
+		figureCount = primitiveCount = 0;
+		pooledBytes = 0;
 	}
 
 	/** Flush queued items through the backend without 2D background copy. */
@@ -597,8 +682,11 @@ public class Engine {
 					break;
 				}
 				case Graphics3D.COMMAND_FLUSH:
-					flushItems();
-					resetQueue();
+					try {
+						flushItems();
+					} finally {
+						resetQueue();
+					}
 					break;
 				case Graphics3D.COMMAND_NOP:
 					i += cmd & 0xFFFFFF;

@@ -18,7 +18,7 @@
  *
  * Note: the original FigureNode pool (RenderNode.FigureNode stack) is backend-specific.
  * Here the engine data layer exposes fillBuffers() / setPosture() / setPattern() which
- * any Micro3dBackend consumes; per-frame node pooling is handled inside the backend.
+ * any Micro3dBackend consumes; queued snapshot pooling is handled by Engine.
  */
 package com.mascotcapsule.micro3d.v3.base;
 

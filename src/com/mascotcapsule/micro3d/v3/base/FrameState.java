@@ -62,6 +62,7 @@ public final class FrameState {
 	public void reset(int width, int height) {
 		this.width = width;
 		this.height = height;
+		java.util.Arrays.fill(textures, null);
 		texturesLen = 0;
 		textureIdx = 0;
 		specular = null;
@@ -79,6 +80,10 @@ public final class FrameState {
 		public int toonThreshold;
 		public int toonHigh;
 		public int toonLow;
+
+		// Optional attributes can disappear on the next draw. Keep their storage
+		// separate from the active fields exposed to a backend.
+		FloatBuffer normalStorage;
 
 		void capture(FrameState env) {
 			System.arraycopy(env.viewMatrix, 0, viewMatrix, 0, 12);
@@ -99,10 +104,10 @@ public final class FrameState {
 
 	/** A Figure render: pre-sorted opaque/translucent submeshes of a model. */
 	public static final class FigureItem extends DrawItem {
-		public final Model model;
-		public final TextureImpl[] textures;
-		public final FloatBuffer vertices;
-		public final FloatBuffer normals;
+		public Model model;
+		public TextureImpl[] textures;
+		public FloatBuffer vertices;
+		public FloatBuffer normals;
 
 		public FigureItem(Model model, TextureImpl[] textures, FloatBuffer vertices, FloatBuffer normals) {
 			this.model = model;
@@ -114,12 +119,13 @@ public final class FrameState {
 
 	/** An immediate-mode primitive batch (from renderPrimitives / command list). */
 	public static final class PrimitiveItem extends DrawItem {
-		public final int command;
-		public final FloatBuffer vertices;
-		public final FloatBuffer normals;
-		public final ByteBuffer texCoords;
-		public final ByteBuffer colors;
-		public final TextureImpl texture;
+		ByteBuffer colorStorage, uvStorage;
+		public int command;
+		public FloatBuffer vertices;
+		public FloatBuffer normals;
+		public ByteBuffer texCoords;
+		public ByteBuffer colors;
+		public TextureImpl texture;
 
 		public PrimitiveItem(int command, FloatBuffer vertices, FloatBuffer normals,
 							 ByteBuffer texCoords, ByteBuffer colors, TextureImpl texture) {

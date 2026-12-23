@@ -119,15 +119,21 @@ public class Graphics3D {
 		if (this.graphics != null) {
 			throw new IllegalStateException("Target already bound");
 		}
-		this.graphics = graphics;
 		backend.bind(graphics, doClip);
+		this.graphics = graphics;
 	}
 
-	public final void dispose() {
-		// resources are reclaimed on finalize / GC
+	public final synchronized void dispose() {
+		engine.dispose();
+		Graphics target = graphics;
+		graphics = null;
+		if (target != null) backend.release(target);
+		if (backend instanceof Micro3dBackend.Disposable) {
+			((Micro3dBackend.Disposable) backend).dispose();
+		}
 	}
 
-	public final void drawCommandList(Texture[] textures, int x, int y,
+	public final synchronized void drawCommandList(Texture[] textures, int x, int y,
 									  FigureLayout layout, Effect3D effect, int[] commandList) {
 		checkTargetIsValid();
 		if (layout == null || effect == null || commandList == null) {
@@ -145,7 +151,7 @@ public class Graphics3D {
 		engine.drawCommandList(commandList);
 	}
 
-	public final void drawCommandList(Texture texture, int x, int y,
+	public final synchronized void drawCommandList(Texture texture, int x, int y,
 									  FigureLayout layout, Effect3D effect, int[] commandList) {
 		checkTargetIsValid();
 		if (layout == null || effect == null || commandList == null) {
@@ -158,14 +164,12 @@ public class Graphics3D {
 		engine.resetEnvironmentSize();
 		RenderProxy.setProjection(engine, layout);
 		RenderProxy.setEffects(engine, effect);
-		if (texture != null) {
-			engine.setTexture(texture.impl);
-		}
+		engine.setTexture(texture == null ? null : texture.impl);
 
 		engine.drawCommandList(commandList);
 	}
 
-	public final void drawFigure(Figure figure, int x, int y, FigureLayout layout, Effect3D effect) {
+	public final synchronized void drawFigure(Figure figure, int x, int y, FigureLayout layout, Effect3D effect) {
 		checkTargetIsValid();
 		if (figure == null || layout == null || effect == null) {
 			throw new NullPointerException();
@@ -177,44 +181,42 @@ public class Graphics3D {
 		RenderProxy.setProjection(engine, layout);
 		RenderProxy.setEffects(engine, effect);
 		Texture texture = figure.getTexture();
-		if (texture != null) {
-			engine.setTexture(texture.impl);
-		}
+		engine.setTexture(texture == null ? null : texture.impl);
 
 		engine.postFigure(figure.impl);
-		engine.flushFrame();
-		engine.resetQueue();
+		try {
+			engine.flushFrame();
+		} finally {
+			engine.resetQueue();
+		}
 	}
 
-	public final void flush() {
+	public final synchronized void flush() {
 		checkTargetIsValid();
-		engine.flushItems();
-		engine.resetQueue();
+		try {
+			engine.flushItems();
+		} finally {
+			engine.resetQueue();
+		}
 	}
 
 	public final synchronized void release(Graphics graphics) {
 		if (graphics == null) {
 			throw new NullPointerException("Argument 'Graphics' is NULL");
 		}
-		if (graphics != this.graphics) {
-			// mismatched target: drop any pending draws, do not present
-			if (backend != null) {
-				engine.resetQueue();
-			}
+		Graphics bound = this.graphics;
+		try {
+			// Mismatched targets discard the queue without presenting.
+			if (bound == graphics) engine.flushItems();
+		} finally {
+			engine.resetQueue();
+			engine.env.reset(0, 0);
 			this.graphics = null;
-			return;
+			if (bound != null) backend.release(bound);
 		}
-		// Mascot Capsule semantics: renderFigure/renderPrimitives/drawCommandList are
-		// deferred (they only enqueue). A frame is submitted either by an explicit
-		// flush() or by release() (which also presents to the bound target). Games that
-		// do bind -> renderFigure* -> release rely on this release() to flush.
-		engine.flushItems();
-		engine.resetQueue();
-		backend.release(graphics);
-		this.graphics = null;
 	}
 
-	public final void renderFigure(Figure figure, int x, int y,
+	public final synchronized void renderFigure(Figure figure, int x, int y,
 								   FigureLayout layout, Effect3D effect) {
 		checkTargetIsValid();
 		if (figure == null || layout == null || effect == null) {
@@ -231,7 +233,7 @@ public class Graphics3D {
 		engine.postFigure(figure.impl);
 	}
 
-	public final void renderPrimitives(Texture texture, int x, int y,
+	public final synchronized void renderPrimitives(Texture texture, int x, int y,
 									   FigureLayout layout, Effect3D effect,
 									   int command, int numPrimitives, int[] vertexCoords,
 									   int[] normals, int[] textureCoords, int[] colors) {
@@ -249,9 +251,7 @@ public class Graphics3D {
 		engine.resetEnvironmentSize();
 		RenderProxy.setProjection(engine, layout);
 		RenderProxy.setEffects(engine, effect);
-		if (texture != null) {
-			engine.setTexture(texture.impl);
-		}
+		engine.setTexture(texture == null ? null : texture.impl);
 
 		engine.postPrimitives(command | numPrimitives << 16, vertexCoords, 0, normals, 0, textureCoords, 0, colors, 0);
 	}

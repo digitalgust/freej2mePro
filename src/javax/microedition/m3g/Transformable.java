@@ -41,6 +41,12 @@ public abstract class Transformable extends Object3D
 		{
 			throw new NullPointerException();
 		}
+		// Textures never have a parent. Compose directly into the caller's matrix.
+		if (this instanceof Texture2D)
+		{
+			getLocalCompositeTransform(transform);
+			return;
+		}
 		transform.setIdentity();
 		appendCompositeTransform(transform, this);
 	}

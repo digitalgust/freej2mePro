@@ -248,23 +248,35 @@ public final class Micro3dRasterizer {
 
 	/** Per-triangle shading context (immutable snapshot). */
 	public static final class Shading {
-		public final TextureData texture;
-		public final TextureData sphere;
-		public final Light light;
-		public final boolean enableLighting;
-		public final boolean toon;
-		public final int toonThreshold;
-		public final int toonHigh;
-		public final int toonLow;
-		public final int blendMode;       // BLEND_NORMAL/HALF/ADD/SUB
-		public final boolean colorKey;
-		public final boolean flatShading;
-		public final int alphaThreshold;  // 0..255
-		public final boolean cullBack;
-		public final boolean cullFront;
-		public final boolean useTextureAlpha;
+		public TextureData texture;
+		public TextureData sphere;
+		public Light light;
+		public boolean enableLighting;
+		public boolean toon;
+		public int toonThreshold;
+		public int toonHigh;
+		public int toonLow;
+		public int blendMode;       // BLEND_NORMAL/HALF/ADD/SUB
+		public boolean colorKey;
+		public boolean flatShading;
+		public int alphaThreshold;  // 0..255
+		public boolean cullBack;
+		public boolean cullFront;
+		public boolean useTextureAlpha;
+
+		Shading() {}
 
 		public Shading(TextureData texture, TextureData sphere, Light light,
+					   boolean enableLighting, boolean toon, int toonThreshold,
+					   int toonHigh, int toonLow, int blendMode, boolean colorKey,
+					   boolean flatShading, int alphaThreshold,
+					   boolean cullBack, boolean cullFront,
+					   boolean useTextureAlpha) {
+			set(texture, sphere, light, enableLighting, toon, toonThreshold, toonHigh, toonLow,
+					blendMode, colorKey, flatShading, alphaThreshold, cullBack, cullFront, useTextureAlpha);
+		}
+
+		void set(TextureData texture, TextureData sphere, Light light,
 					   boolean enableLighting, boolean toon, int toonThreshold,
 					   int toonHigh, int toonLow, int blendMode, boolean colorKey,
 					   boolean flatShading, int alphaThreshold,

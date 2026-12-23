@@ -34,7 +34,7 @@ import org.recompile.mobile.PlatformGraphics;
 
 import com.mascotcapsule.micro3d.v3.Graphics3D;
 
-public class SoftwareMicro3dBackend implements Micro3dBackend {
+public class SoftwareMicro3dBackend implements Micro3dBackend, Micro3dBackend.Disposable {
     private static final float CLIP_EPSILON = 1.0e-5f;
     private static final int CLIP_PLANE_NEAR = 0;
     private static final int CLIP_PLANE_FAR = 1;
@@ -45,6 +45,7 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
     private int targetWidth;
     private int targetHeight;
     private float[] depthBuffer;
+    private final Micro3dRasterizer.Shading shading = new Micro3dRasterizer.Shading();
     private final float[] mvp = new float[16];
 
     private static final class ClipVertex {
@@ -52,6 +53,26 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
         float r, g, b, a;
         float u, v;
         float nx, ny, nz;
+
+        void clear() {
+            cx = cy = cz = cw = r = g = b = a = u = v = nx = ny = nz = 0;
+        }
+    }
+
+    // Per backend, consumed synchronously by the rasterizer. Each clipping
+    // plane can add two intersections; the second plane still reads the first.
+    private final float[] cc = new float[4];
+    private final ClipVertex[] clipVertices = {new ClipVertex(), new ClipVertex(), new ClipVertex()};
+    private final ClipVertex[] tmpA = new ClipVertex[8], tmpB = new ClipVertex[8];
+    private final ClipVertex[] intersections = new ClipVertex[8];
+    private int intersectionCount;
+    private final Micro3dRasterizer.Vertex[] projected = new Micro3dRasterizer.Vertex[8];
+
+    public SoftwareMicro3dBackend() {
+        for (int i = 0; i < projected.length; i++) {
+            projected[i] = new Micro3dRasterizer.Vertex();
+            intersections[i] = new ClipVertex();
+        }
     }
 
     @Override
@@ -112,7 +133,14 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
 
     @Override
     public void release(Object target) {
+        targetWidth = targetHeight = 0;
         boundGraphics = null;
+        surface = null;
+    }
+
+    public void dispose() {
+        release(null);
+        depthBuffer = null;
     }
 
     private void clearDepth() {
@@ -127,12 +155,22 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
         if (frame.items.isEmpty()) {
             return;
         }
+        try {
+            renderPasses(frame);
+        } finally {
+            shading.texture = shading.sphere = null;
+            shading.light = null;
+        }
+    }
+
+    private void renderPasses(FrameState frame) {
         clearDepth();
         Micro3dRasterizer r = new Micro3dRasterizer(surface, clip, depthBuffer);
         // pass 0: opaque (depth write on), pass 1: translucent (depth write off)
         for (int pass = 0; pass < 2; pass++) {
             boolean depthWrite = (pass == 0);
-            for (FrameState.DrawItem item : frame.items) {
+            for (int i = 0; i < frame.items.size(); i++) {
+                FrameState.DrawItem item = frame.items.elementAt(i);
                 MathUtil.multiplyMM(mvp, item.projMatrix, item.viewMatrix);
                 if (item instanceof FrameState.FigureItem) {
                     renderFigure(r, (FrameState.FigureItem) item, mvp, pass, depthWrite);
@@ -341,7 +379,7 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
         FloatBuffer normals = item.normals;
         ByteBuffer colors = item.colors;
         ByteBuffer texCoords = item.texCoords;
-        int vertexCount = vertices.capacity() / 3;
+        int vertexCount = vertices.limit() / 3;
         vertices.position(0);
         // Engine.postPrimitives() expands both PER_FACE and PER_VERTEX colors into a
         // packed per-vertex RGB buffer. Only PER_COMMAND stays as a single 3-byte color.
@@ -362,12 +400,12 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
         }
         FloatBuffer vertices = item.vertices;
         ByteBuffer colors = item.colors;
-        int vertexCount = vertices.capacity() / 3;
+        int vertexCount = vertices.limit() / 3;
         int command = item.command;
         int perCommandColor = 0xFFFFFFFF;
         boolean expandedVertexColors = (command & Graphics3D.PDATA_COLOR_PER_COMMAND)
                 != Graphics3D.PDATA_COLOR_PER_COMMAND;
-        if (!expandedVertexColors && colors.capacity() >= 3) {
+        if (!expandedVertexColors && colors.limit() >= 3) {
             perCommandColor = 0xFF000000 | ((colors.get(0) & 0xFF) << 16)
                     | ((colors.get(1) & 0xFF) << 8) | (colors.get(2) & 0xFF);
         }
@@ -390,12 +428,12 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
         }
         FloatBuffer vertices = item.vertices;
         ByteBuffer colors = item.colors;
-        int vertexCount = vertices.capacity() / 3;
+        int vertexCount = vertices.limit() / 3;
         int command = item.command;
         int perCommandColor = 0xFFFFFFFF;
         boolean expandedVertexColors = (command & Graphics3D.PDATA_COLOR_PER_COMMAND)
                 != Graphics3D.PDATA_COLOR_PER_COMMAND;
-        if (!expandedVertexColors && colors.capacity() >= 3) {
+        if (!expandedVertexColors && colors.limit() >= 3) {
             perCommandColor = 0xFF000000 | ((colors.get(0) & 0xFF) << 16)
                     | ((colors.get(1) & 0xFF) << 8) | (colors.get(2) & 0xFF);
         }
@@ -436,7 +474,7 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
                 semiTrans);
         FloatBuffer vertices = item.vertices;
         ByteBuffer texCoords = item.texCoords;
-        int vertexCount = vertices.capacity() / 4;
+        int vertexCount = vertices.limit() / 4;
         for (int triBase = 0; triBase + 2 < vertexCount; triBase += 3) {
             drawClipSpaceTriangle(r, vertices, texCoords, triBase, s, depthWrite);
         }
@@ -457,13 +495,14 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
                                                   int blend, boolean colorKey,
                                                   boolean cullBack, boolean cullFront,
                                                   boolean useTextureAlpha) {
-        return new Micro3dRasterizer.Shading(
+        shading.set(
                 texture, sphere, item.light, enableLight, toon,
                 item.toonThreshold, item.toonHigh, item.toonLow,
                 blend, colorKey,
                 false /*flatShading*/,
                 0 /*alphaThreshold*/,
                 cullBack, cullFront, useTextureAlpha);
+        return shading;
     }
 
     private void drawPrimitiveTriangle(Micro3dRasterizer r, FrameState.PrimitiveItem item,
@@ -471,15 +510,14 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
                                        ByteBuffer texCoords, ByteBuffer colors, int triBase,
                                        float[] mvp, Micro3dRasterizer.Shading s,
                                        boolean expandedVertexColors, boolean depthWrite, int command) {
-        ClipVertex[] clipVertices = new ClipVertex[3];
-        float[] cc = new float[4];
         for (int k = 0; k < 3; k++) {
             int vi = (triBase + k) * 3;
             float x = vertices.get(vi);
             float y = vertices.get(vi + 1);
             float z = vertices.get(vi + 2);
             Mat4.transformPoint(mvp, x, y, z, cc);
-            ClipVertex v = new ClipVertex();
+            ClipVertex v = clipVertices[k];
+            v.clear();
             v.cx = cc[0];
             v.cy = cc[1];
             v.cz = cc[2];
@@ -488,13 +526,13 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
             v.a = 255;
             if (expandedVertexColors && colors != null) {
                 int ci = (triBase + k) * 3;
-                if (ci + 2 < colors.capacity()) {
+                if (ci + 2 < colors.limit()) {
                     colors.position(ci);
                     v.r = colors.get() & 0xFF;
                     v.g = colors.get() & 0xFF;
                     v.b = colors.get() & 0xFF;
                 }
-            } else if (colors != null && colors.capacity() >= 3
+            } else if (colors != null && colors.limit() >= 3
                     && (command & Graphics3D.PDATA_COLOR_PER_COMMAND) == Graphics3D.PDATA_COLOR_PER_COMMAND) {
                 v.r = colors.get(0) & 0xFF;
                 v.g = colors.get(1) & 0xFF;
@@ -511,12 +549,11 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
             }
             if (texCoords != null) {
                 int ti = (triBase + k) * 2;
-                if (ti + 1 < texCoords.capacity()) {
+                if (ti + 1 < texCoords.limit()) {
                     v.u = texCoords.get(ti) & 0xFF;
                     v.v = texCoords.get(ti + 1) & 0xFF;
                 }
             }
-            clipVertices[k] = v;
         }
         rasterClippedTriangle(r, clipVertices, s, depthWrite);
     }
@@ -524,10 +561,10 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
     private void drawClipSpaceTriangle(Micro3dRasterizer r,
                                        FloatBuffer vertices, ByteBuffer texCoords,
                                        int triBase, Micro3dRasterizer.Shading s, boolean depthWrite) {
-        ClipVertex[] clipVertices = new ClipVertex[3];
         for (int k = 0; k < 3; k++) {
             int vi = (triBase + k) * 4;
-            ClipVertex v = new ClipVertex();
+            ClipVertex v = clipVertices[k];
+            v.clear();
             v.cx = vertices.get(vi);
             v.cy = vertices.get(vi + 1);
             v.cz = vertices.get(vi + 2);
@@ -535,11 +572,10 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
             v.r = v.g = v.b = 255;
             v.a = 255;
             int ti = (triBase + k) * 2;
-            if (ti + 1 < texCoords.capacity()) {
+            if (ti + 1 < texCoords.limit()) {
                 v.u = texCoords.get(ti) & 0xFF;
                 v.v = texCoords.get(ti + 1) & 0xFF;
             }
-            clipVertices[k] = v;
         }
         rasterClippedTriangle(r, clipVertices, s, depthWrite);
     }
@@ -548,15 +584,14 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
                               FloatBuffer vertices, FloatBuffer normals, ByteBuffer texCoords,
                               int triBase, float[] mvp, float[] viewMatrix,
                               Micro3dRasterizer.Shading s, boolean depthWrite) {
-        ClipVertex[] clipVertices = new ClipVertex[3];
-        float[] cc = new float[4];
         for (int k = 0; k < 3; k++) {
             int vi = (triBase + k) * 3;
             float x = vertices.get(vi);
             float y = vertices.get(vi + 1);
             float z = vertices.get(vi + 2);
             Mat4.transformPoint(mvp, x, y, z, cc);
-            ClipVertex v = new ClipVertex();
+            ClipVertex v = clipVertices[k];
+            v.clear();
             v.cx = cc[0];
             v.cy = cc[1];
             v.cz = cc[2];
@@ -575,7 +610,6 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
             int tcOff = (triBase + k) * 5;
             v.u = texCoords.get(tcOff) & 0xFF;
             v.v = texCoords.get(tcOff + 1) & 0xFF;
-            clipVertices[k] = v;
         }
         rasterClippedTriangle(r, clipVertices, s, depthWrite);
     }
@@ -584,15 +618,14 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
                                    FloatBuffer vertices, FloatBuffer normals, ByteBuffer materialData,
                                    int triBase, float[] mvp, float[] viewMatrix,
                                    Micro3dRasterizer.Shading s, boolean depthWrite) {
-        ClipVertex[] clipVertices = new ClipVertex[3];
-        float[] cc = new float[4];
         for (int k = 0; k < 3; k++) {
             int vi = (triBase + k) * 3;
             float x = vertices.get(vi);
             float y = vertices.get(vi + 1);
             float z = vertices.get(vi + 2);
             Mat4.transformPoint(mvp, x, y, z, cc);
-            ClipVertex v = new ClipVertex();
+            ClipVertex v = clipVertices[k];
+            v.clear();
             v.cx = cc[0];
             v.cy = cc[1];
             v.cz = cc[2];
@@ -611,15 +644,13 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
                     transformNormal(viewMatrix, v);
                 }
             }
-            clipVertices[k] = v;
         }
         rasterClippedTriangle(r, clipVertices, s, depthWrite);
     }
 
     private void rasterClippedTriangle(Micro3dRasterizer r, ClipVertex[] source,
                                        Micro3dRasterizer.Shading s, boolean depthWrite) {
-        ClipVertex[] tmpA = new ClipVertex[8];
-        ClipVertex[] tmpB = new ClipVertex[8];
+        intersectionCount = 0;
         int count = source.length;
         for (int i = 0; i < count; i++) {
             tmpA[i] = source[i];
@@ -638,13 +669,11 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
         if (count < 3) {
             return;
         }
-        Micro3dRasterizer.Vertex[] projected = new Micro3dRasterizer.Vertex[count];
         for (int i = 0; i < count; i++) {
-            Micro3dRasterizer.Vertex v = new Micro3dRasterizer.Vertex();
+            Micro3dRasterizer.Vertex v = projected[i];
             if (!projectToScreen(v, tmpA[i])) {
                 return;
             }
-            projected[i] = v;
         }
         for (int i = 1; i + 1 < count; i++) {
             r.rasterTriangle(projected[0], projected[i], projected[i + 1], s, true, depthWrite);
@@ -694,7 +723,7 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
     }
 
     private ClipVertex interpolateClipVertex(ClipVertex a, ClipVertex b, float t) {
-        ClipVertex out = new ClipVertex();
+        ClipVertex out = intersections[intersectionCount++];
         out.cx = lerp(a.cx, b.cx, t);
         out.cy = lerp(a.cy, b.cy, t);
         out.cz = lerp(a.cz, b.cz, t);
@@ -759,20 +788,20 @@ public class SoftwareMicro3dBackend implements Micro3dBackend {
 
     private Micro3dRasterizer.Vertex projectPrimitiveVertex(FloatBuffer vertices, float[] mvp, int vertexIndex) {
         int vi = vertexIndex * 3;
-        float[] cc = new float[4];
         Mat4.transformPoint(mvp, vertices.get(vi), vertices.get(vi + 1), vertices.get(vi + 2), cc);
-        ClipVertex cv = new ClipVertex();
+        ClipVertex cv = clipVertices[0];
+        cv.clear();
         cv.cx = cc[0];
         cv.cy = cc[1];
         cv.cz = cc[2];
         cv.cw = cc[3];
-        Micro3dRasterizer.Vertex out = new Micro3dRasterizer.Vertex();
+        Micro3dRasterizer.Vertex out = projected[vertexIndex & 1];
         return projectToScreen(out, cv) ? out : null;
     }
 
     private static int vertexColor(ByteBuffer colors, int vertexIndex) {
         int ci = vertexIndex * 3;
-        if (ci + 2 >= colors.capacity()) {
+        if (ci + 2 >= colors.limit()) {
             return 0xFFFFFFFF;
         }
         return 0xFF000000 | ((colors.get(ci) & 0xFF) << 16)

@@ -63,7 +63,7 @@ public class Camera extends Node
 				{
 					throw new ArithmeticException();
 				}
-				transform.set(getProjectionTransform(0, 0));
+				writeProjection(0, 0, transform);
 			}
 		}
 		return projectionType;
@@ -108,10 +108,16 @@ public class Camera extends Node
 	Transform getProjectionTransform(int viewportWidth, int viewportHeight)
 	{
 		Transform transform = new Transform();
+		writeProjection(viewportWidth, viewportHeight, transform);
+		return transform;
+	}
+
+	void writeProjection(int viewportWidth, int viewportHeight, Transform transform)
+	{
 		if (projectionType == GENERIC)
 		{
 			transform.set(genericTransform);
-			return transform;
+			return;
 		}
 
 		float aspectRatio = projectionParams[1];
@@ -121,7 +127,7 @@ public class Camera extends Node
 		}
 		float near = projectionParams[2];
 		float far = projectionParams[3];
-		float[] matrix = new float[16];
+		float[] matrix = transform.getMatrix();
 		M3GMath.setIdentity(matrix);
 
 		if (projectionType == PERSPECTIVE)
@@ -143,9 +149,6 @@ public class Camera extends Node
 			matrix[10] = 2f / (near - far);
 			matrix[11] = (far + near) / (near - far);
 		}
-
-		transform.set(matrix);
-		return transform;
 	}
 
 }
