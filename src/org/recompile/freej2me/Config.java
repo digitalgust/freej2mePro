@@ -36,10 +36,9 @@ import org.recompile.mobile.Mobile;
 import org.recompile.mobile.PlatformImage;
 
 public class Config {
-    public boolean isRunning = false;
+    public volatile boolean isRunning;
 
     private PlatformImage lcd;
-    private Graphics gc;
     private int width;
     private int height;
 
@@ -65,9 +64,6 @@ public class Config {
         this.mobile = mobile;
         width = mobile.getPlatform().lcdWidth;
         height = mobile.getPlatform().lcdHeight;
-
-        lcd = new PlatformImage(width, height);
-        gc = lcd.getGraphics();
 
         menu = new ArrayList<String[]>();
         menu.add(new String[]{"Resume Game", "Display Size", "Sound", "Limit FPS", "Phone", "Rotate", "Return"}); // 0 - Main Menu
@@ -164,8 +160,6 @@ public class Config {
             if (width != w || height != h) {
                 width = w;
                 height = h;
-                lcd = new PlatformImage(width, height);
-                gc = lcd.getGraphics();
             }
         } catch (Exception e) {
             System.out.println("Problem Reading Config: " + configFile);
@@ -191,13 +185,18 @@ public class Config {
     }
 
     public void start() {
-        isRunning = true;
-        render();
+        synchronized (this) {
+            drawMenu();
+            isRunning = true;
+        }
         mobile.getPlatform().painter.run();
     }
 
     public void stop() {
-        isRunning = false;
+        synchronized (this) {
+            isRunning = false;
+            lcd = null;
+        }
         mobile.getPlatform().painter.run();
     }
 
@@ -317,11 +316,24 @@ public class Config {
         render();
     }
 
-    public BufferedImage getLCD() {
-        return lcd.getCanvas();
+    // Snapshot the reference under the same lock as stop() and resize.
+    public synchronized BufferedImage getLCD() {
+        return lcd == null ? null : lcd.getCanvas();
     }
 
     public void render() {
+        synchronized (this) {
+            if (!isRunning) return;
+            drawMenu();
+        }
+        mobile.getPlatform().painter.run();
+    }
+
+    private void drawMenu() {
+        if (lcd == null || lcd.getWidth() != width || lcd.getHeight() != height) {
+            lcd = new PlatformImage(width, height);
+        }
+        Graphics gc = lcd.getGraphics();
         String label;
         String title = "Game Options";
 
@@ -413,8 +425,6 @@ public class Config {
             int[] bounds = new int[]{0, dy, width, dy + ah, i};
             menuItemBounds.add(bounds);
         }
-
-        mobile.getPlatform().painter.run();
     }
 
     private void doMenuAction() {
@@ -457,7 +467,6 @@ public class Config {
 
                 menuid = 2;
                 itemid = 0;
-                render();
                 break;
 
             case 2: // Restart Required Notice
@@ -528,8 +537,6 @@ public class Config {
                 break;
 
         }
-
-        render();
     }
 
     private void updateDisplaySize(int w, int h) {
@@ -539,9 +546,6 @@ public class Config {
         onChange.run();
         width = w;
         height = h;
-        lcd = new PlatformImage(width, height);
-        gc = lcd.getGraphics();
-
     }
 
     private void updateSound(String value) {

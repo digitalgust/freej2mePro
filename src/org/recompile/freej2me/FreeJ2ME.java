@@ -74,6 +74,8 @@ public class FreeJ2ME extends J2meSandBox {
      */
     static Map<ThreadGroup, Mobile> threadgroup2mobile = Collections.synchronizedMap(new HashMap<>());
     private static final List<FreeJ2ME> activeInstances = Collections.synchronizedList(new ArrayList<FreeJ2ME>());
+    private static final Object cleanupLock = new Object();
+    private static Thread cleanupWorker;
 
     String[] args;
 
@@ -109,12 +111,12 @@ public class FreeJ2ME extends J2meSandBox {
     }
 
     private static Thread startWindowsTimer() {
-//        String vm = System.getProperty("java.vm.name", "");
-//        if (!System.getProperty("os.name", "").startsWith("Windows")
-//                || !"1.8".equals(System.getProperty("java.specification.version"))
-//                || !(vm.contains("HotSpot") || vm.contains("OpenJDK"))) {
-//            return null;
-//        }
+        String vm = System.getProperty("java.vm.name", "");
+        if (!System.getProperty("os.name", "").startsWith("Windows")
+                || !"1.8".equals(System.getProperty("java.specification.version"))
+                || !(vm.contains("HotSpot") || vm.contains("OpenJDK"))) {
+            return null;
+        }
         // Windows HotSpot 8 requests a finer timer period during non-10-ms sleeps.
         // As in KEmulator, keep one such sleep pending so MIDlet timed waits stay accurate.
         Thread timer = new Thread(() -> {
@@ -266,34 +268,60 @@ public class FreeJ2ME extends J2meSandBox {
             return;
         }
         synchronized (this) {
-            if (threadGroupCleanupStarted) return;
             threadGroupCleanupStarted = true;
         }
 
-        // Run outside the sandbox group so this cleanup thread does not keep
-        // the group alive while it waits for the MIDlet's remaining threads.
-        ThreadGroup cleanupGroup = group.getParent();
-        if (cleanupGroup == null) {
-            activeInstances.remove(this);
-            threadgroup2mobile.remove(group);
-            return;
+        // One worker outside all sandbox groups also rechecks earlier cleanup
+        // requests. A per-instance worker can be stopped together with another
+        // sandbox, leaving its entry in the static lists indefinitely.
+        synchronized (cleanupLock) {
+            if (cleanupWorker == null || !cleanupWorker.isAlive()) {
+                ThreadGroup root = group;
+                while (root.getParent() != null) root = root.getParent();
+                cleanupWorker = new Thread(root, new Runnable() {
+                    public void run() {
+                        runCleanupWorker();
+                    }
+                }, "FreeJ2ME threadgroup cleanup");
+                cleanupWorker.setDaemon(true);
+                cleanupWorker.start();
+            }
+            cleanupLock.notifyAll();
         }
-        Thread cleanup = new Thread(cleanupGroup, new Runnable() {
-            public void run() {
-                while (sandboxGroupHasLiveThreads(group)) {
-                    try {
-                        Thread.sleep(50L);
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                        return;
+    }
+
+    private static void runCleanupWorker() {
+        for (;;) {
+            synchronized (cleanupLock) {
+                FreeJ2ME[] snapshot;
+                synchronized (activeInstances) {
+                    snapshot = activeInstances.toArray(new FreeJ2ME[activeInstances.size()]);
+                }
+                boolean pending = false;
+                for (int i = 0; i < snapshot.length; i++) {
+                    FreeJ2ME instance = snapshot[i];
+                    synchronized (instance) {
+                        if (!instance.threadGroupCleanupStarted) continue;
+                    }
+                    ThreadGroup group = instance.sandboxThreadGroup;
+                    if (group != null && sandboxGroupHasLiveThreads(group)) {
+                        pending = true;
+                    } else {
+                        if (group != null) threadgroup2mobile.remove(group);
+                        activeInstances.remove(instance);
                     }
                 }
-                threadgroup2mobile.remove(group);
-                activeInstances.remove(FreeJ2ME.this);
+                if (!pending) {
+                    cleanupWorker = null;
+                    return;
+                }
+                try {
+                    cleanupLock.wait(250L);
+                } catch (InterruptedException ignored) {
+                    // A cleanup request must not be abandoned on interruption.
+                }
             }
-        }, "FreeJ2ME threadgroup cleanup-" + this);
-        cleanup.setDaemon(true);
-        cleanup.start();
+        }
     }
 
     private static boolean sandboxGroupHasLiveThreads(ThreadGroup group) {
@@ -1058,12 +1086,13 @@ public class FreeJ2ME extends J2meSandBox {
 
         public void paint(Graphics g) {
             try {
-                if (config.isRunning) {
+                java.awt.image.BufferedImage menu = config.getLCD();
+                if (menu != null) {
                     if (!rotateDisplay) {
-                        g.drawImage(config.getLCD(), cx, cy, cw, ch, null);
+                        g.drawImage(menu, cx, cy, cw, ch, null);
                     } else {
                         // If rotated, simply redraw the config menu with different width and height
-                        g.drawImage(config.getLCD(), cy, cx, cw, ch, null);
+                        g.drawImage(menu, cy, cx, cw, ch, null);
                     }
                 } else {
                     if (!rotateDisplay) {

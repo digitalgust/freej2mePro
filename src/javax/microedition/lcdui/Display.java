@@ -44,6 +44,8 @@ public class Display {
     private volatile Displayable current;
 
     public Vector<Runnable> serialCalls;
+    private int serialCallsHead;
+    private boolean destroyed;
 
     private Timer timer;
 
@@ -59,19 +61,53 @@ public class Display {
     }
 
     public void callSerially(Runnable r) {
-        serialCalls.add(r);
+        if (r == null) throw new NullPointerException("runnable");
+        synchronized (serialCalls) {
+            if (!destroyed) serialCalls.add(r);
+        }
     }
 
     private class SerialCallTimerTask extends TimerTask {
         public void run() {
-            if (!serialCalls.isEmpty()) {
-                try {
-                    serialCalls.get(0).run();
-                    serialCalls.removeElement(0);
-                } catch (Exception e) {
+            // Drain a bounded batch, rather than limiting the queue to one
+            // callback per frame. Remove before running so a failing callback
+            // cannot permanently block everything behind it.
+            long deadline = System.currentTimeMillis() + 8;
+            for (int i = 0; i < 64; i++) {
+                Runnable task;
+                synchronized (serialCalls) {
+                    if (destroyed || serialCallsHead == serialCalls.size()) {
+                        compactSerialCalls();
+                        return;
+                    }
+                    task = serialCalls.set(serialCallsHead++, null);
+                    if (serialCallsHead >= 4096 && serialCallsHead >= serialCalls.size() / 2) {
+                        compactSerialCalls();
+                    }
                 }
+                try {
+                    if (task != null) task.run();
+                } catch (ThreadDeath death) {
+                    throw death;
+                } catch (Throwable e) {
+                    System.err.println("Display.callSerially callback failed: " + e);
+                }
+                if (System.currentTimeMillis() >= deadline) return;
             }
         }
+    }
+
+    // Called while holding serialCalls. Periodically release consumed slots
+    // without shifting the entire backlog for every callback.
+    private void compactSerialCalls() {
+        if (serialCallsHead == 0) return;
+        int remaining = serialCalls.size() - serialCallsHead;
+        Runnable[] pending = new Runnable[remaining];
+        for (int i = 0; i < remaining; i++) pending[i] = serialCalls.get(serialCallsHead + i);
+        serialCalls.clear();
+        for (int i = 0; i < remaining; i++) serialCalls.add(pending[i]);
+        serialCallsHead = 0;
+        if (remaining == 0 && serialCalls.capacity() > 1024) serialCalls.trimToSize();
     }
 
     public boolean flashBacklight(int duration) {
@@ -172,6 +208,12 @@ public class Display {
     }
 
     public void destroy() {
+        synchronized (serialCalls) {
+            destroyed = true;
+            serialCalls.clear();
+            serialCalls.trimToSize();
+            serialCallsHead = 0;
+        }
         timer.cancel();
     }
 }

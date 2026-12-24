@@ -17,7 +17,6 @@
 package javax.microedition.lcdui.game;
 
 import org.recompile.freej2me.FreeJ2ME;
-import org.recompile.mobile.PlatformImage;
 
 import javax.microedition.lcdui.Canvas;
 import javax.microedition.lcdui.Graphics;
@@ -37,11 +36,6 @@ public abstract class GameCanvas extends Canvas {
 
     protected GameCanvas(boolean suppressKeyEvents) {
         this.suppressKeyEvents = suppressKeyEvents;
-
-        width = FreeJ2ME.getMobile().getPlatform().lcdWidth;
-        height = FreeJ2ME.getMobile().getPlatform().lcdHeight;
-
-        platformImage = new PlatformImage(width, height);
     }
 
     protected Graphics getGraphics() {

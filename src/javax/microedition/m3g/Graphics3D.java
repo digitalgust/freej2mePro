@@ -53,7 +53,9 @@ public class Graphics3D {
     private final Transform cameraTransform = new Transform();
     private final Vector<Light> lights = new Vector<Light>();
     private final Vector<Transform> lightTransforms = new Vector<Transform>();
+    // Software-only scratch. A new binding/viewport must not inherit old depth.
     private float[] depthBuffer;
+    private boolean depthValid;
     private final Hashtable morphedVertexBufferCache = new Hashtable();
     private SpritePool spritePool;
     private SoftwareMatrices softwareMatrices;
@@ -139,7 +141,7 @@ public class Graphics3D {
         this.hints = hints;
         vieww = width;
         viewh = height;
-        ensureDepthBuffer();
+        depthValid = false;
         backend.bindTarget(target, depthBuffer, hints);
     }
 
@@ -219,7 +221,7 @@ public class Graphics3D {
         if (spritePool != null) spritePool.release();
         target = null;
         depthBufferEnabled = false;
-        depthBuffer = null;
+        depthValid = false;
         hints = 0;
         viewx = 0;
         viewy = 0;
@@ -429,9 +431,9 @@ public class Graphics3D {
         checkViewport(width, height);
         viewx = x;
         viewy = y;
+        if (width != vieww || height != viewh) depthValid = false;
         vieww = width;
         viewh = height;
-        ensureDepthBuffer();
     }
 
     private Transform copyTransform(Transform transform) {
@@ -664,28 +666,19 @@ public class Graphics3D {
     }
 
     private void clearDepth(Background background) {
-        boolean clearDepth = depthBufferEnabled && (background == null || background.isDepthClearEnabled());
-        if (!clearDepth) {
-            return;
-        }
-        ensureDepthBuffer();
-        for (int i = 0; i < depthBuffer.length; i++) {
-            depthBuffer[i] = Float.POSITIVE_INFINITY;
+        if (depthBufferEnabled && (background == null || background.isDepthClearEnabled())) {
+            depthValid = false;
         }
     }
 
     private void ensureDepthBuffer() {
-        if (!depthBufferEnabled || vieww <= 0 || viewh <= 0) {
-            depthBuffer = null;
-            return;
-        }
+        if (!depthBufferEnabled || depthValid) return;
         int size = vieww * viewh;
-        if (depthBuffer == null || depthBuffer.length != size) {
+        if (depthBuffer == null || depthBuffer.length < size) {
             depthBuffer = new float[size];
-            for (int i = 0; i < depthBuffer.length; i++) {
-                depthBuffer[i] = Float.POSITIVE_INFINITY;
-            }
         }
+        java.util.Arrays.fill(depthBuffer, 0, size, Float.POSITIVE_INFINITY);
+        depthValid = true;
     }
 
     private static final class SoftwareMatrices {
@@ -697,6 +690,7 @@ public class Graphics3D {
     }
 
     private void renderTriangleStripsWithSoftwareBackend(VertexBuffer vertices, TriangleStripArray triangles, Appearance appearance, Transform transform) {
+        ensureDepthBuffer();
         renderTriangleStrips(vertices, triangles, appearance, transform);
     }
 

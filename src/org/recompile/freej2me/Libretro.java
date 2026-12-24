@@ -250,9 +250,10 @@ public class Libretro extends J2meSandBox
 									try
 									{
 										int[] data;
-										if(config.isRunning)
+										java.awt.image.BufferedImage menu = config.getLCD();
+										if(menu != null)
 										{
-											data = config.getLCD().getRGB(0, 0, lcdWidth, lcdHeight, null, 0, lcdWidth);
+											data = menu.getRGB(0, 0, lcdWidth, lcdHeight, null, 0, lcdWidth);
 										}
 										else
 										{

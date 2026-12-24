@@ -176,8 +176,21 @@ public class PlatformGraphics extends javax.microedition.lcdui.Graphics implemen
             long right = Math.min((long) source.getWidth(), (long) x + width);
             long bottom = Math.min((long) source.getHeight(), (long) y + height);
             if (right <= left || bottom <= top) return;
-            BufferedImage sub = source.getSubimage(left, top, (int) (right - left), (int) (bottom - top));
-            gc.drawImage(sub, left, top, null);
+            if (left == 0 && top == 0 && right == source.getWidth() && bottom == source.getHeight()) {
+                gc.drawImage(source, 0, 0, null);
+                return;
+            }
+            // miniJVM's getSubimage copies every pixel in the dirty region.
+            Rectangle previous = gc.getClipBounds();
+            try {
+                gc.clipRect(left, top, (int) (right - left), (int) (bottom - top));
+                gc.drawImage(source, 0, 0, null);
+            } finally {
+                // Desktop Graphics2D can have no user clip. miniJVM's Rectangle
+                // is not a Shape, so use the four-int overload for real bounds.
+                if (previous == null) gc.setClip(null);
+                else gc.setClip(previous.x, previous.y, previous.width, previous.height);
+            }
         } catch (Exception e) {
             e.printStackTrace();
             //System.out.println("flushGraphics A:"+e.getMessage());
@@ -486,90 +499,70 @@ public class PlatformGraphics extends javax.microedition.lcdui.Graphics implemen
         gc.translate(-x, -y);
     }
 
-    public void drawPixels(byte[] pixels, byte[] transparencyMask, int offset, int scanlength, int x, int y, int width, int height, int manipulation, int format) {
-        //System.out.println("drawPixels A "+format); // Found In Use
-        int[] Type1 = {0xFFFFFFFF, 0xFF000000, 0x00FFFFFF, 0x00000000};
-        int c = 0;
-        int[] data;
-        BufferedImage temp;
-        PlatformImageTransform pt;
-        BufferedImage bi;
-        switch (format) {
-            case -1: // TYPE_BYTE_1_GRAY_VERTICAL // used by Monkiki's Castles
-                data = new int[width * height];
-                int ods = offset / scanlength;
-                int oms = offset % scanlength;
-                int b = ods % 8; //Bit offset in a byte
-                for (int yj = 0; yj < height; yj++) {
-                    int ypos = yj * width;
-                    int tmp = (ods + yj) / 8 * scanlength + oms;
-                    for (int xj = 0; xj < width; xj++) {
-                        c = ((pixels[tmp + xj] >> b) & 1);
-                        if (transparencyMask != null) {
-                            c |= (((transparencyMask[tmp + xj] >> b) & 1) ^ 1) << 1;
-                        }
-                        data[(yj * width) + xj] = Type1[c];
-                    }
-                    b++;
-                    if (b > 7) b = 0;
-                }
+    // Each Graphics owns one scratch image. The draw is synchronous and all
+    // pixels are overwritten, including transparent ones, before every use.
+    private BufferedImage pixelImage;
+    private int[] pixelRow;
+    private static final int[] GRAY_COLORS = {0xFFFFFFFF, 0xFF000000, 0x00FFFFFF, 0};
 
-                temp = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
-                temp.setRGB(0, 0, width, height, data, 0, width);
-//                pt = PlatformImage.nokiaTransformImage(temp, manipulation);
-//                bi = PlatformImage.getTransformedImage(temp, pt);
-//                gc.drawImage(bi, x, y, null);
-                drawImageNokia(temp, x, y, 0, manipulation);
-                break;
-
-            case 1: // TYPE_BYTE_1_GRAY // used by Monkiki's Castles
-                data = new int[pixels.length * 8];
-
-                for (int i = (offset / 8); i < pixels.length; i++) {
-                    for (int j = 7; j >= 0; j--) {
-                        c = ((pixels[i] >> j) & 1);
-                        if (transparencyMask != null) {
-                            c |= (((transparencyMask[i] >> j) & 1) ^ 1) << 1;
-                        }
-                        data[(i * 8) + (7 - j)] = Type1[c];
-                    }
-                }
-                temp = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
-                temp.setRGB(0, 0, width, height, data, 0, scanlength);
-//                pt = PlatformImage.nokiaTransformImage(temp, manipulation);
-//                bi = PlatformImage.getTransformedImage(temp, pt);
-//                gc.drawImage(bi, x, y, null);
-                drawImageNokia(temp, x, y, 0, manipulation);
-                break;
-
-            default:
-                System.out.println("drawPixels A : Format " + format + " Not Implemented");
+    private BufferedImage pixelImage(int width, int height) {
+        if (pixelImage == null || pixelImage.getWidth() != width || pixelImage.getHeight() != height) {
+            pixelImage = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
         }
+        return pixelImage;
     }
 
-    public void drawPixels(int[] pixels, boolean transparency, int offset, int scanlength, int x, int y, int width, int height, int manipulation, int format) {
-        //System.out.println("drawPixels B "+format+" "+transparency); // Found In Use
-        BufferedImage temp = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
-        temp.setRGB(0, 0, width, height, pixels, offset, scanlength);
-//        PlatformImageTransform pt = PlatformImage.nokiaTransformImage(temp, manipulation);
-//        BufferedImage temp2 = PlatformImage.getTransformedImage(temp, pt);
-//        gc.drawImage(temp2, x, y, null);
+    private int[] pixelRow(int width) {
+        if (pixelRow == null || pixelRow.length < width) pixelRow = new int[width];
+        return pixelRow;
+    }
+
+    public synchronized void drawPixels(byte[] pixels, byte[] transparencyMask, int offset, int scanlength, int x, int y, int width, int height, int manipulation, int format) {
+        if (format != -1 && format != 1) {
+            System.out.println("drawPixels A : Format " + format + " Not Implemented");
+            return;
+        }
+        BufferedImage temp = pixelImage(width, height);
+        int[] row = pixelRow(width);
+        for (int j = 0; j < height; j++) {
+            if (format == -1) { // TYPE_BYTE_1_GRAY_VERTICAL
+                int line = offset / scanlength + j;
+                int start = line / 8 * scanlength + offset % scanlength;
+                for (int i = 0; i < width; i++) {
+                    row[i] = grayPixel(pixels, transparencyMask, start + i, line & 7);
+                }
+            } else { // TYPE_BYTE_1_GRAY, most significant bit first
+                for (int i = 0; i < width; i++) {
+                    int bit = j * scanlength + i;
+                    int index = bit / 8;
+                    row[i] = index < offset / 8 ? 0 : grayPixel(pixels, transparencyMask, index, 7 - (bit & 7));
+                }
+            }
+            temp.setRGB(0, j, width, 1, row, 0, width);
+        }
         drawImageNokia(temp, x, y, 0, manipulation);
     }
 
-    public void drawPixels(short[] pixels, boolean transparency, int offset, int scanlength, int x, int y, int width, int height, int manipulation, int format) {
-        //System.out.println("drawPixels C "+format+" "+transparency); // Found In Use
-        int[] data = new int[pixels.length];
-        for (int i = 0; i < pixels.length; i++) {
-            data[i] = pixelToColor(pixels[i], format);
-            //if(!transparency) { data[i] &=0x00FFFFFF; } //gust :not same as nokia define
-        }
+    private static int grayPixel(byte[] pixels, byte[] mask, int index, int bit) {
+        int color = (pixels[index] >> bit) & 1;
+        if (mask != null) color |= (((mask[index] >> bit) & 1) ^ 1) << 1;
+        return GRAY_COLORS[color];
+    }
 
-        BufferedImage temp = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
-        temp.setRGB(0, 0, width, height, data, offset, scanlength);
-//        PlatformImageTransform pt = PlatformImage.nokiaTransformImage(temp, manipulation);
-//        BufferedImage temp2 = PlatformImage.getTransformedImage(temp, pt);
-//        gc.drawImage(temp2, x, y, null);
+    public synchronized void drawPixels(int[] pixels, boolean transparency, int offset, int scanlength, int x, int y, int width, int height, int manipulation, int format) {
+        BufferedImage temp = pixelImage(width, height);
+        temp.setRGB(0, 0, width, height, pixels, offset, scanlength);
+        drawImageNokia(temp, x, y, 0, manipulation);
+    }
+
+    public synchronized void drawPixels(short[] pixels, boolean transparency, int offset, int scanlength, int x, int y, int width, int height, int manipulation, int format) {
+        BufferedImage temp = pixelImage(width, height);
+        int[] row = pixelRow(width);
+        for (int j = 0; j < height; j++) {
+            int start = offset + j * scanlength;
+            for (int i = 0; i < width; i++) row[i] = pixelToColor(pixels[start + i], format);
+            temp.setRGB(0, j, width, 1, row, 0, width);
+        }
         drawImageNokia(temp, x, y, 0, manipulation);
     }
 
